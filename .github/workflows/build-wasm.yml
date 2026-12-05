@@ -7,11 +7,11 @@ on:
   pull_request:
   workflow_dispatch:
     inputs:
-      update_sdk:
-        description: "Run `cargo horizon-mod update` before building"
+      sdk_rev:
+        description: "Override Horizon SDK commit SHA from rdbtCVS/horizon (defaults to Cargo.toml)"
         required: false
-        type: boolean
-        default: false
+        type: string
+        default: ""
 
 permissions:
   contents: write
@@ -23,33 +23,89 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - name: Resolve Horizon SDK commit
+        id: sdk
+        env:
+          INPUT_SDK_REV: ${{ inputs.sdk_rev }}
+        run: |
+          set -euo pipefail
+          REV="${INPUT_SDK_REV:-}"
+          if [ -z "$REV" ]; then
+            REV="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["metadata"]["horizon"]["sdk"])')"
+          fi
+          [[ "$REV" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Invalid SDK commit SHA: $REV"; exit 1; }
+          echo "rev=$REV" >> "$GITHUB_OUTPUT"
 
-      - name: Cache Cargo & Horizon SDK
+      - name: Checkout Horizon backup repo (rdbtCVS/horizon)
+        id: horizon
+        env:
+          SDK_REV: ${{ steps.sdk.outputs.rev }}
+        run: |
+          set -euo pipefail
+          rm -rf .horizon-repo
+          git init .horizon-repo
+          git -C .horizon-repo remote add origin https://github.com/rdbtCVS/horizon.git
+          git -C .horizon-repo fetch --depth 1 origin "$SDK_REV"
+          git -C .horizon-repo checkout --detach FETCH_HEAD
+          echo "rust_version=$(tr -d '[:space:]' < .horizon-repo/tools/ci/rust-version)" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.horizon.outputs.rust_version }}
+          components: rust-src
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo & cargo-horizon-mod
         uses: actions/cache@v4
         with:
           path: |
             ~/.cargo/bin/cargo-horizon-mod
+            ~/.cargo/bin/.cargo-horizon-mod-rev
             ~/.cargo/registry
             ~/.cargo/git
-            .horizon/sdk
-          key: ${{ runner.os }}-horizon-wasm-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}
+          key: ${{ runner.os }}-horizon-wasm-${{ steps.sdk.outputs.rev }}-${{ hashFiles('Cargo.toml') }}
           restore-keys: |
+            ${{ runner.os }}-horizon-wasm-${{ steps.sdk.outputs.rev }}-
             ${{ runner.os }}-horizon-wasm-
 
-      - name: Install cargo-horizon-mod
+      - name: Install cargo-horizon-mod from rdbtCVS/horizon
+        env:
+          SDK_REV: ${{ steps.sdk.outputs.rev }}
         run: |
-          if ! command -v cargo-horizon-mod >/dev/null 2>&1; then
-            cargo install --locked --git https://github.com/horizon-rust/horizon cargo-horizon-mod
+          set -euo pipefail
+          if [ "$(cat ~/.cargo/bin/.cargo-horizon-mod-rev 2>/dev/null || true)" != "$SDK_REV" ] || ! command -v cargo-horizon-mod >/dev/null 2>&1; then
+            (cd .horizon-repo && cargo install --locked --force --path crates/cargo-horizon-mod)
+            printf '%s\n' "$SDK_REV" > ~/.cargo/bin/.cargo-horizon-mod-rev
           fi
 
-      - name: Update SDK pin (optional)
-        if: ${{ inputs.update_sdk == true }}
-        run: cargo horizon-mod update
-
-      - name: Build WASM .hmod
-        run: cargo horizon-mod build --wasm
+      - name: Stage mod inside Horizon checkout & build WASM .hmod
+        run: |
+          set -euo pipefail
+          rm -rf .horizon-repo/.mod-build
+          mkdir -p .horizon-repo/.mod-build
+          for p in src assets data horizon-mod.toml icon.png LICENSE NOTICE.md README.md; do
+            if [ -e "$p" ]; then
+              cp -a "$p" .horizon-repo/.mod-build/
+            fi
+          done
+          python3 - <<'PY'
+          from pathlib import Path
+          text = Path("Cargo.toml").read_text()
+          updated = text.replace(
+              'path = ".horizon/sdk/api/crates/horizon-mod-api"',
+              'path = "../crates/horizon-mod-api"',
+          )
+          if updated == text:
+              raise SystemExit("Failed to rewrite horizon-mod-api path in Cargo.toml")
+          if "[workspace]" not in updated:
+              updated = updated.rstrip() + "\n\n[workspace]\n"
+          Path(".horizon-repo/.mod-build/Cargo.toml").write_text(updated)
+          PY
+          (cd .horizon-repo/.mod-build && cargo horizon-mod build --wasm)
+          grep -A5 '^\[wasm\]' .horizon-repo/.mod-build/horizon-mod.toml || true
+          mkdir -p target/horizon-mod
+          cp .horizon-repo/.mod-build/target/horizon-mod/appleskin_hzn.hmod target/horizon-mod/appleskin_hzn.hmod
 
       - name: Check packaged .hmod
         run: cargo horizon-mod check target/horizon-mod/appleskin_hzn.hmod
