@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       sdk_rev:
-        description: "Override Horizon SDK commit SHA from rdbtCVS/horizon (defaults to Cargo.toml)"
+        description: "Override Horizon SDK commit SHA from horizon-rust/horizon (defaults to Cargo.toml)"
         required: false
         type: string
         default: ""
@@ -44,7 +44,7 @@ jobs:
           set -euo pipefail
           rm -rf .horizon-repo
           git init .horizon-repo
-          git -C .horizon-repo remote add origin https://github.com/rdbtCVS/horizon.git
+          git -C .horizon-repo remote add origin https://github.com/horizon-rust/horizon
           git -C .horizon-repo fetch --depth 1 origin "$SDK_REV"
           git -C .horizon-repo checkout --detach FETCH_HEAD
           echo "rust_version=$(tr -d '[:space:]' < .horizon-repo/tools/ci/rust-version)" >> "$GITHUB_OUTPUT"
