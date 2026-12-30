@@ -1,9 +1,10 @@
 id = "appleskin_hzn"
 name = "AppleSkin (Horizon)"
-version = "1.1.1"
+version = "1.1.2"
 description = "Shows the saturation hidden behind your hunger bar, and what a food item will restore."
 authors = ["Iuaititi"]
 license = "MIT"
 api = "0.2"
 side = "client"
 capabilities = ["registries"]
+namespaces = ["appleskin"]

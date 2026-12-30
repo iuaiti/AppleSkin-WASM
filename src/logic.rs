@@ -557,8 +557,7 @@ pub fn compute_hud_offsets(
 ) -> HudOffsets {
     let containers = f64::from(max_health / 2.0).ceil().max(0.0) as i32;
     let absorption_int = absorption.ceil().max(0.0) as i32;
-    let absorb_containers = f64::from(absorption_int).ceil() as i32 / 2
-        + i32::from(absorption_int % 2 != 0);
+    let absorb_containers = (f64::from(absorption_int) / 2.0).ceil() as i32;
     let mut health_bars = containers + absorb_containers;
     if !(0..=1000).contains(&health_bars) {
         health_bars = 0;
@@ -569,7 +568,7 @@ pub fn compute_hud_offsets(
 
     let current = health.ceil() as i32;
     let should_animate_health = animate && (current + absorption_int <= 4);
-    let regen_denom = max_health.ceil().max(0.0) as i32 + 5;
+    let regen_denom = (max_health + 5.0).ceil().max(0.0) as i32;
     let regen_index = if animate && has_regeneration && regen_denom > 0 {
         gui_ticks.rem_euclid(regen_denom)
     } else {
@@ -761,9 +760,34 @@ pub fn horizon_tooltip_position(
     (x.round(), y.round())
 }
 
-/// Formats F3 Debug Screen line matching `DebugInfoHudEntry.java` (`"hunger: 20, sat: 5.00, exh: 0.00/4"`).
+/// Formats a finite float like Java's `DecimalFormat("#.##")`.
+fn format_trimmed_two_decimals(v: f32) -> String {
+    if !v.is_finite() {
+        return "0".to_owned();
+    }
+    let mut s = format!("{v:.2}");
+    if s.contains('.') {
+        while s.ends_with('0') {
+            s.pop();
+        }
+        if s.ends_with('.') {
+            s.pop();
+        }
+    }
+    if s == "-0" {
+        "0".to_owned()
+    } else {
+        s
+    }
+}
+
+/// Formats F3 Debug Screen line matching `DebugInfoHudEntry.java` (`"hunger: 20, sat: 5, exh: 0.25/4"`).
 pub fn format_debug_food_line(food_level: i32, saturation: f32, exhaustion: f32) -> String {
-    format!("hunger: {food_level}, sat: {saturation:.2}, exh: {exhaustion:.2}/4")
+    format!(
+        "hunger: {food_level}, sat: {}, exh: {exhaustion:.2}/{}",
+        format_trimmed_two_decimals(saturation),
+        format_trimmed_two_decimals(MAX_EXHAUSTION),
+    )
 }
 
 #[cfg(test)]
@@ -920,7 +944,15 @@ mod tests {
     fn debug_line_matches_original_format() {
         assert_eq!(
             format_debug_food_line(20, 5.0, 0.25),
-            "hunger: 20, sat: 5.00, exh: 0.25/4"
+            "hunger: 20, sat: 5, exh: 0.25/4"
+        );
+        assert_eq!(
+            format_debug_food_line(18, 4.5, 1.2),
+            "hunger: 18, sat: 4.5, exh: 1.20/4"
+        );
+        assert_eq!(
+            format_debug_food_line(15, 2.75, 0.0),
+            "hunger: 15, sat: 2.75, exh: 0.00/4"
         );
     }
 

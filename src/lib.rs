@@ -1,8 +1,10 @@
 //! AppleSkin for Horizon: saturation, hunger/health previews, exhaustion underlay,
-//! graphical food tooltips, and F3 debug food info matching original AppleSkin 26.3.
+//! graphical food tooltips, and F3 debug food info matching original AppleSkin 26.3,
+//! with full Minecraft vanilla/HD and AppleSkin resource pack compatibility.
 
 mod logic;
 
+use std::borrow::Cow;
 use std::sync::Mutex;
 
 use logic::{
@@ -15,16 +17,17 @@ use logic::{
 };
 use mod_api::{
     ClientHost, ClientTickPostEvent, ComponentId, DebugEntry, DebugEntryLinesEvent, DebugGroup,
-    DrawContext, EffectCategory, Flow, GuiDraw, GuiLayerPostEvent, GuiLayerPreEvent, Hand, Hooks,
-    Identifier, ItemKey, ItemResource, ItemStack, RegisterDebugEntriesEvent, Registrar,
-    RegistrationContext, RenderTooltipGatherComponentsEvent, RenderTooltipPreEvent,
-    ScreenRenderPostEvent, SettingSpec, Text, TooltipDisplay, TooltipElement, TooltipImage,
-    TooltipImageSource, client::hud_layout::PoseOp,
+    DrawContext, EffectCategory, Flow, GuiDraw, GuiLayerPostEvent, GuiLayerPreEvent, Hand,
+    HealthHudEvent, Hooks, HudStatusLayoutEvent, Identifier, ItemKey, ItemResource, ItemStack,
+    RegisterDebugEntriesEvent, Registrar, RegistrationContext, RenderTooltipGatherComponentsEvent,
+    RenderTooltipPreEvent, RenderTooltipTransformEvent, ScreenRenderPostEvent, SettingSpec, Text,
+    TooltipDisplay, TooltipElement, TooltipImage, TooltipImageSource,
+    client::hud_layout::{Blend, PoseOp},
 };
 
-const DEBUG_FOOD_STATS_ID: &str = "appleskin_hzn:food_stats";
-const ICONS_SPRITE: &str = "appleskin_hzn:gui/icons";
-const OUTLINE_SPRITE: &str = "appleskin_hzn:gui/sprites/tooltip_hunger_outline";
+const DEBUG_FOOD_STATS_ID: &str = "appleskin:food_stats";
+const ICONS_TEXTURE: &str = "appleskin:textures/icons.png";
+const OUTLINE_SPRITE: &str = "appleskin:tooltip_hunger_outline";
 const TOOLTIP_MARKER_ITEM: &str = "minecraft:structure_void";
 
 #[derive(Clone, Debug)]
@@ -36,9 +39,24 @@ struct InspectedFood {
 
 #[derive(Clone, Debug)]
 struct PendingTooltip {
-    x: f32,
-    y: f32,
+    box_x: f32,
+    box_y: f32,
+    y_off: f32,
+    scale: f32,
+    offset: [f32; 2],
+    confirmed: bool,
     overlay: TooltipFoodOverlay,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct HudSnapshot {
+    tick: i32,
+    hardcore: bool,
+    vehicle_hearts: i32,
+    max_health: f32,
+    absorption: f32,
+    regeneration: bool,
+    valid: bool,
 }
 
 #[derive(Default)]
@@ -46,7 +64,10 @@ struct ModState {
     gui_ticks: i32,
     flash: FlashState,
     riding_mount: bool,
+    show_food_while_riding: bool,
+    hud: HudSnapshot,
     marker_item: Option<ItemKey>,
+    icons_texture: Option<Identifier>,
     pending_tooltips: Vec<PendingTooltip>,
 }
 
@@ -68,14 +89,57 @@ fn marker_item_key(host: &dyn ClientHost, state: &mut ModState) -> Option<ItemKe
     state.marker_item
 }
 
+fn icons_texture_id(state: &mut ModState) -> Option<Identifier> {
+    if state.icons_texture.is_none() {
+        state.icons_texture = Identifier::parse(ICONS_TEXTURE).ok();
+    }
+    state.icons_texture.clone()
+}
+
+fn gui_sprite(sprite: &'static str, x: i32, y: i32, w: i32, h: i32, color: u32) -> GuiDraw {
+    GuiDraw::Sprite {
+        sprite: Cow::Borrowed(sprite),
+        x,
+        y,
+        w,
+        h,
+        region: None,
+        color,
+        blend: Blend::Textured,
+    }
+}
+
+fn gui_icons_blit(
+    id: &Identifier,
+    x: i32,
+    y: i32,
+    u: f32,
+    v: f32,
+    w: i32,
+    h: i32,
+    color: u32,
+) -> GuiDraw {
+    GuiDraw::Texture {
+        id: id.clone(),
+        x,
+        y,
+        w,
+        h,
+        uv: [u, v],
+        src: [w, h],
+        tex: [256, 256],
+        color,
+    }
+}
+
 fn food_sprite_name(rotten: bool, kind: FoodSpriteKind) -> &'static str {
     match (rotten, kind) {
-        (false, FoodSpriteKind::Empty) => "gui/sprites/hud/food_empty",
-        (false, FoodSpriteKind::Half) => "gui/sprites/hud/food_half",
-        (false, FoodSpriteKind::Full) => "gui/sprites/hud/food_full",
-        (true, FoodSpriteKind::Empty) => "gui/sprites/hud/food_empty_hunger",
-        (true, FoodSpriteKind::Half) => "gui/sprites/hud/food_half_hunger",
-        (true, FoodSpriteKind::Full) => "gui/sprites/hud/food_full_hunger",
+        (false, FoodSpriteKind::Empty) => "hud/food_empty",
+        (false, FoodSpriteKind::Half) => "hud/food_half",
+        (false, FoodSpriteKind::Full) => "hud/food_full",
+        (true, FoodSpriteKind::Empty) => "hud/food_empty_hunger",
+        (true, FoodSpriteKind::Half) => "hud/food_half_hunger",
+        (true, FoodSpriteKind::Full) => "hud/food_full_hunger",
     }
 }
 
@@ -86,11 +150,14 @@ enum FoodSpriteKind {
     Full,
 }
 
-fn heart_sprite_name(kind: HeartSpriteKind) -> &'static str {
-    match kind {
-        HeartSpriteKind::Container => "gui/sprites/hud/heart/container",
-        HeartSpriteKind::Half => "gui/sprites/hud/heart/half",
-        HeartSpriteKind::Full => "gui/sprites/hud/heart/full",
+fn heart_sprite_name(hardcore: bool, kind: HeartSpriteKind) -> &'static str {
+    match (hardcore, kind) {
+        (false, HeartSpriteKind::Container) => "hud/heart/container",
+        (false, HeartSpriteKind::Half) => "hud/heart/half",
+        (false, HeartSpriteKind::Full) => "hud/heart/full",
+        (true, HeartSpriteKind::Container) => "hud/heart/container_hardcore",
+        (true, HeartSpriteKind::Half) => "hud/heart/hardcore_half",
+        (true, HeartSpriteKind::Full) => "hud/heart/hardcore_full",
     }
 }
 
@@ -161,6 +228,7 @@ fn inspect_food(host: &dyn ClientHost, stack: &ItemStack) -> Option<InspectedFoo
 
 fn draw_saturation_icons(
     draw: &mut dyn DrawContext,
+    icons_id: Option<&Identifier>,
     right: f32,
     top: f32,
     offsets: &[[i32; 2]],
@@ -168,60 +236,74 @@ fn draw_saturation_icons(
     saturation_gained: f32,
     alpha: f32,
 ) {
+    let icons = saturation_overlay_icons(saturation_level, saturation_gained);
+    if icons.is_empty() {
+        return;
+    }
+    let ri = right.round() as i32;
+    let ti = top.round() as i32;
     let tint = with_alpha(0xFFFFFF, alpha);
-    for (i, frame) in saturation_overlay_icons(saturation_level, saturation_gained) {
+
+    if let Some(id) = icons_id {
+        let draws: Vec<GuiDraw> = icons
+            .iter()
+            .map(|&(i, frame)| {
+                let [ox, oy] = offsets.get(i).copied().unwrap_or([-(i as i32 * 8) - 9, 0]);
+                gui_icons_blit(id, ri + ox, ti + oy, frame as f32 * ICON, 0.0, 9, 9, tint)
+            })
+            .collect();
+        if draw.gui_paint_checked(&draws).is_ok() {
+            return;
+        }
+    }
+
+    let a = (alpha.clamp(0.0, 1.0) * 255.0).floor() as u32;
+    for (i, frame) in icons {
         let [ox, oy] = offsets.get(i).copied().unwrap_or([-(i as i32 * 8) - 9, 0]);
-        let x = right + ox as f32;
-        let y = top + oy as f32;
-        let src = [frame as f32 * ICON, 0.0, ICON, ICON];
-        if !draw.sprite(ICONS_SPRITE, src, [x, y, ICON, ICON], Some(tint)) {
-            let a = (alpha.clamp(0.0, 1.0) * 255.0).floor() as u32;
-            for (row, line) in SATURATION[frame].iter().enumerate() {
-                for (col, ch) in line.bytes().enumerate() {
-                    if let Some(argb) = cell_color(ch) {
-                        let color = (a << 24) | (argb & 0x00FF_FFFF);
-                        draw.fill([x + col as f32, y + row as f32, 1.0, 1.0], color);
-                    }
+        let x = ri as f32 + ox as f32;
+        let y = ti as f32 + oy as f32;
+        for (row, line) in SATURATION[frame].iter().enumerate() {
+            for (col, ch) in line.bytes().enumerate() {
+                if let Some(argb) = cell_color(ch) {
+                    let color = (a << 24) | (argb & 0x00FF_FFFF);
+                    draw.fill([x + col as f32, y + row as f32, 1.0, 1.0], color);
                 }
             }
         }
     }
 }
 
-fn draw_exhaustion_underlay(draw: &mut dyn DrawContext, right: f32, top: f32, exhaustion: f32) {
+fn draw_exhaustion_underlay(
+    draw: &mut dyn DrawContext,
+    icons_id: Option<&Identifier>,
+    right: f32,
+    top: f32,
+    exhaustion: f32,
+) {
     let w = exhaustion_width(exhaustion);
     if w <= 0 {
         return;
     }
-    let wf = w as f32;
-    let dx = right - wf;
+    let ri = right.round() as i32;
+    let ti = top.round() as i32;
     let tint = with_alpha(0xFFFFFF, 0.75);
-    if !draw.sprite(ICONS_SPRITE, [81.0 - wf, 18.0, wf, 9.0], [dx, top, wf, 9.0], Some(tint)) {
-        let pixel = with_alpha(PALETTE[9], 0.75);
-        for row in 0..9 {
-            for col in (81 - w)..81 {
-                if (row + col) % 2 == 1 {
-                    draw.fill([(right - 81.0) + col as f32, top + row as f32, 1.0, 1.0], pixel);
-                }
-            }
+    if let Some(id) = icons_id {
+        let draws = [gui_icons_blit(id, ri - w, ti, (81 - w) as f32, 18.0, w, 9, tint)];
+        if draw.gui_paint_checked(&draws).is_ok() {
+            return;
         }
     }
-}
 
-fn draw_scaled_label(draw: &mut dyn DrawContext, text: &str, x: f32, y: f32, dx: i32, dy: i32) {
-    let draws = [
-        GuiDraw::Push(vec![PoseOp::Translate(x, y), PoseOp::Scale(0.75, 0.75)]),
-        GuiDraw::Text {
-            text: Text::literal(text),
-            x: dx,
-            y: dy,
-            color: 0xFFAA_AAAA,
-            shadow: true,
-        },
-        GuiDraw::Pop,
-    ];
-    if draw.gui_paint(&draws).is_err() {
-        draw.text(text, [x + dx as f32 * 0.75, y + dy as f32 * 0.75], 0xFFAA_AAAA, true);
+    let pixel = with_alpha(PALETTE[9], 0.75);
+    for row in 0..9 {
+        for col in (81 - w)..81 {
+            if (row + col) % 2 == 1 {
+                draw.fill(
+                    [(ri as f32 - 81.0) + col as f32, ti as f32 + row as f32, 1.0, 1.0],
+                    pixel,
+                );
+            }
+        }
     }
 }
 
@@ -253,28 +335,46 @@ fn draw_tooltip_saturation_fallback(
     }
 }
 
-fn draw_food_tooltip(draw: &mut dyn DrawContext, pending: &PendingTooltip) {
+fn draw_food_tooltip(
+    draw: &mut dyn DrawContext,
+    icons_id: Option<&Identifier>,
+    pending: &PendingTooltip,
+) {
     let overlay = &pending.overlay;
     let default_hunger = overlay.default_food.nutrition;
     let modified_hunger = overlay.modified_food.nutrition;
+    let base_x = pending.box_x.round() as i32;
+    let base_y = (pending.box_y + pending.y_off).round() as i32;
+
+    let transformed = (pending.scale - 1.0).abs() > 1e-4
+        || pending.offset[0] != 0.0
+        || pending.offset[1] != 0.0;
+
+    let mut draws = Vec::with_capacity(64);
+    if transformed {
+        draws.push(GuiDraw::Push(vec![
+            PoseOp::Translate(
+                pending.box_x + pending.offset[0],
+                pending.box_y + pending.offset[1],
+            ),
+            PoseOp::Scale(pending.scale, pending.scale),
+            PoseOp::Translate(-pending.box_x, -pending.box_y),
+        ]));
+    }
 
     // Hunger row (right to left so drumsticks face the right way).
-    let mut x = pending.x + (overlay.hunger_bars - 1) as f32 * 9.0;
-    let y = pending.y;
+    let mut x = base_x + (overlay.hunger_bars - 1) * 9;
+    let y = base_y;
     let empty_sprite = food_sprite_name(false, FoodSpriteKind::Empty);
+    let default_tint = with_alpha(0xFFFFFF, 0.25);
 
     let mut i = 0;
     while i < overlay.hunger_bars * 2 {
-        draw.sprite(empty_sprite, [0.0, 0.0, 9.0, 9.0], [x, y, 9.0, 9.0], None);
+        draws.push(gui_sprite(empty_sprite, x, y, 9, 9, 0xFFFF_FFFF));
 
         let outline = FoodOutline::classify(modified_hunger, default_hunger, i);
         if outline != FoodOutline::Normal {
-            draw.sprite(
-                OUTLINE_SPRITE,
-                [0.0, 0.0, 9.0, 9.0],
-                [x, y, 9.0, 9.0],
-                Some(outline.argb()),
-            );
+            draws.push(gui_sprite(OUTLINE_SPRITE, x, y, 9, 9, outline.argb()));
         }
 
         let default_half = default_hunger - 1 == i;
@@ -286,12 +386,7 @@ fn draw_food_tooltip(draw: &mut dyn DrawContext, pending: &PendingTooltip) {
                 FoodSpriteKind::Full
             },
         );
-        draw.sprite(
-            default_sprite,
-            [0.0, 0.0, 9.0, 9.0],
-            [x, y, 9.0, 9.0],
-            Some(with_alpha(0xFFFFFF, 0.25)),
-        );
+        draws.push(gui_sprite(default_sprite, x, y, 9, 9, default_tint));
 
         if modified_hunger > i {
             let modified_half = modified_hunger - 1 == i;
@@ -303,47 +398,100 @@ fn draw_food_tooltip(draw: &mut dyn DrawContext, pending: &PendingTooltip) {
                     FoodSpriteKind::Full
                 },
             );
-            draw.sprite(modified_sprite, [0.0, 0.0, 9.0, 9.0], [x, y, 9.0, 9.0], None);
+            draws.push(gui_sprite(modified_sprite, x, y, 9, 9, 0xFFFF_FFFF));
         }
 
-        x -= 9.0;
+        x -= 9;
         i += 2;
     }
 
     if let Some(ref text) = overlay.hunger_bars_text {
-        x += 18.0;
-        draw_scaled_label(draw, text, x, y, 2, 2);
+        x += 18;
+        draws.push(GuiDraw::Push(vec![
+            PoseOp::Translate(x as f32, y as f32),
+            PoseOp::Scale(0.75, 0.75),
+        ]));
+        draws.push(GuiDraw::Text {
+            text: Text::literal(text),
+            x: 2,
+            y: 2,
+            color: 0xFFAA_AAAA,
+            shadow: true,
+        });
+        draws.push(GuiDraw::Pop);
     }
 
     // Saturation row (right to left, 7x7 icons).
-    let mut sx = pending.x + (overlay.saturation_bars - 1) as f32 * 7.0;
-    let sy = pending.y + 10.0;
+    let mut sx = base_x + (overlay.saturation_bars - 1) * 7;
+    let sy = base_y + 10;
     let modified_sat = overlay.modified_food.saturation;
     let abs_sat = modified_sat.abs();
     let v = if modified_sat >= 0.0 { 27.0 } else { 34.0 };
 
-    let mut j = 0;
-    while j < overlay.saturation_bars * 2 {
-        let share = (abs_sat - j as f32) / 2.0;
-        let faded = abs_sat <= j as f32;
-        let alpha = if faded { 0.5 } else { 1.0 };
-        let u = tooltip_saturation_u(share);
-        let color = with_alpha(0xFFFFFF, alpha);
-        if !draw.sprite(ICONS_SPRITE, [u, v, 7.0, 7.0], [sx, sy, 7.0, 7.0], Some(color)) {
-            draw_tooltip_saturation_fallback(draw, sx, sy, share, modified_sat < 0.0, alpha);
+    if let Some(id) = icons_id {
+        let mut j = 0;
+        while j < overlay.saturation_bars * 2 {
+            let share = (abs_sat - j as f32) / 2.0;
+            let alpha = if abs_sat <= j as f32 { 0.5 } else { 1.0 };
+            let u = tooltip_saturation_u(share);
+            draws.push(gui_icons_blit(
+                id,
+                sx,
+                sy,
+                u,
+                v,
+                7,
+                7,
+                with_alpha(0xFFFFFF, alpha),
+            ));
+            sx -= 7;
+            j += 2;
         }
-        sx -= 7.0;
-        j += 2;
+    } else {
+        sx -= overlay.saturation_bars * 7;
     }
 
     if let Some(ref text) = overlay.saturation_bars_text {
-        sx += 14.0;
-        draw_scaled_label(draw, text, sx, sy, 2, 1);
+        sx += 14;
+        draws.push(GuiDraw::Push(vec![
+            PoseOp::Translate(sx as f32, sy as f32),
+            PoseOp::Scale(0.75, 0.75),
+        ]));
+        draws.push(GuiDraw::Text {
+            text: Text::literal(text),
+            x: 2,
+            y: 1,
+            color: 0xFFAA_AAAA,
+            shadow: true,
+        });
+        draws.push(GuiDraw::Pop);
+    }
+
+    if transformed {
+        draws.push(GuiDraw::Pop);
+    }
+
+    let painted = draw.gui_paint_checked(&draws).is_ok();
+    if !painted || icons_id.is_none() {
+        let mut fx = (base_x + (overlay.saturation_bars - 1) * 7) as f32;
+        let fy = sy as f32;
+        let mut j = 0;
+        while j < overlay.saturation_bars * 2 {
+            let share = (abs_sat - j as f32) / 2.0;
+            let alpha = if abs_sat <= j as f32 { 0.5 } else { 1.0 };
+            draw_tooltip_saturation_fallback(draw, fx, fy, share, modified_sat < 0.0, alpha);
+            fx -= 7.0;
+            j += 2;
+        }
     }
 }
 
 fn should_show_tooltip(host: &dyn ClientHost, stack: &ItemStack) -> bool {
-    if !TooltipDisplay::for_stack(stack).name_visible(false) {
+    let is_creative = host
+        .local_player()
+        .and_then(|p| p.is_creative(host))
+        .unwrap_or(false);
+    if !TooltipDisplay::for_stack(stack).name_visible(is_creative) {
         return false;
     }
     let show_shift = host
@@ -471,17 +619,54 @@ impl Hooks for Mod {
         }
     }
 
+    fn hud_status_layout(
+        &self,
+        _host: &mut dyn ClientHost,
+        event: &mut HudStatusLayoutEvent<'_>,
+    ) {
+        lock_state(&self.state).show_food_while_riding = event.layout.show_food_while_riding;
+    }
+
+    fn health_hud(
+        &self,
+        _host: &mut dyn ClientHost,
+        event: &mut HealthHudEvent<'_>,
+    ) -> Option<Vec<GuiDraw>> {
+        lock_state(&self.state).hud = HudSnapshot {
+            tick: event.inputs.tick,
+            hardcore: event.inputs.hardcore,
+            vehicle_hearts: event.inputs.vehicle_hearts,
+            max_health: event.inputs.max_health,
+            absorption: event.inputs.absorption,
+            regeneration: event.inputs.regeneration,
+            valid: true,
+        };
+        None
+    }
+
     fn gui_layer_pre(&self, host: &dyn ClientHost, event: &mut GuiLayerPreEvent<'_>) -> Flow {
         match event.layer {
             "minecraft:hotbar" => {
-                lock_state(&self.state).riding_mount = false;
+                let mut state = lock_state(&self.state);
+                state.riding_mount = false;
+                state.show_food_while_riding = false;
+                state.hud.valid = false;
             }
             "minecraft:vehicle_health" => {
                 lock_state(&self.state).riding_mount = true;
             }
             "minecraft:player_health" => {
+                let (show_food, icons_id) = {
+                    let mut state = lock_state(&self.state);
+                    let show_food = if state.hud.valid {
+                        state.hud.vehicle_hearts == 0 || state.show_food_while_riding
+                    } else {
+                        !state.riding_mount
+                    };
+                    (show_food, icons_texture_id(&mut state))
+                };
                 if host.is_paused()
-                    || lock_state(&self.state).riding_mount
+                    || !show_food
                     || !host
                         .setting_bool("show_food_exhaustion_hud_underlay")
                         .unwrap_or(true)
@@ -501,7 +686,7 @@ impl Hooks for Mod {
                 };
                 let [width, height] = event.draw.size();
                 let (_left, right, top) = hud_bar_anchors(width, height);
-                draw_exhaustion_underlay(event.draw, right, top, food.exhaustion);
+                draw_exhaustion_underlay(event.draw, icons_id.as_ref(), right, top, food.exhaustion);
             }
             _ => {}
         }
@@ -512,11 +697,20 @@ impl Hooks for Mod {
         if event.layer != "minecraft:player_health" {
             return;
         }
-        let (riding_mount, gui_ticks) = {
+        let (hud, show_food_while_riding, riding_mount, fallback_ticks, icons_id) = {
             let mut state = lock_state(&self.state);
+            let hud = state.hud;
+            let show_food_while_riding = state.show_food_while_riding;
             let riding = state.riding_mount;
             state.riding_mount = false;
-            (riding, state.gui_ticks)
+            state.hud.valid = false;
+            (
+                hud,
+                show_food_while_riding,
+                riding,
+                state.gui_ticks,
+                icons_texture_id(&mut state),
+            )
         };
         if host.is_paused() {
             return;
@@ -555,18 +749,37 @@ impl Hooks for Mod {
             return;
         };
         let health = living.health(host).unwrap_or(20.0);
-        let max_health = living.max_health(host).unwrap_or(20.0);
-        let absorption = living.absorption(host).unwrap_or(0.0);
+        let max_health = if hud.valid {
+            hud.max_health
+        } else {
+            living.max_health(host).unwrap_or(20.0)
+        };
+        let absorption = if hud.valid {
+            hud.absorption
+        } else {
+            living.absorption(host).unwrap_or(0.0)
+        };
 
-        let has_regen = host
-            .effect_key("minecraft:regeneration")
-            .is_some_and(|k| living.potion_affected(host, k));
+        let has_regen = if hud.valid {
+            hud.regeneration
+        } else {
+            host.effect_key("minecraft:regeneration")
+                .is_some_and(|k| living.potion_affected(host, k))
+        };
         let has_poison = host
             .effect_key("minecraft:poison")
             .is_some_and(|k| living.potion_affected(host, k));
         let has_wither = host
             .effect_key("minecraft:wither")
             .is_some_and(|k| living.potion_affected(host, k));
+
+        let gui_ticks = if hud.valid { hud.tick } else { fallback_ticks };
+        let hardcore = hud.valid && hud.hardcore;
+        let show_food = if hud.valid {
+            hud.vehicle_hearts == 0 || show_food_while_riding
+        } else {
+            !riding_mount
+        };
 
         let offsets = compute_hud_offsets(
             gui_ticks,
@@ -581,10 +794,14 @@ impl Hooks for Mod {
 
         let [width, height] = event.draw.size();
         let (left, right, top) = hud_bar_anchors(width, height);
+        let li = left.round() as i32;
+        let ri = right.round() as i32;
+        let ti = top.round() as i32;
 
-        if !riding_mount && show_saturation {
+        if show_food && show_saturation {
             draw_saturation_icons(
                 event.draw,
+                icons_id.as_ref(),
                 right,
                 top,
                 &offsets.food,
@@ -615,24 +832,20 @@ impl Hooks for Mod {
             return;
         }
 
-        if !riding_mount && show_food_values {
+        if show_food && show_food_values {
             let empty_sprite = food_sprite_name(inspected.is_rotten, FoodSpriteKind::Empty);
             let bg_tint = with_alpha(0xFFFFFF, flash_alpha * 0.25);
             let fg_tint = with_alpha(0xFFFFFF, flash_alpha);
+            let mut draws = Vec::with_capacity(20);
             for (idx, is_half) in hunger_overlay_icons(food.level, inspected.food.nutrition) {
                 let [ox, oy] = offsets
                     .food
                     .get(idx)
                     .copied()
                     .unwrap_or([-(idx as i32 * 8) - 9, 0]);
-                let x = right + ox as f32;
-                let y = top + oy as f32;
-                event.draw.sprite(
-                    empty_sprite,
-                    [0.0, 0.0, ICON, ICON],
-                    [x, y, ICON, ICON],
-                    Some(bg_tint),
-                );
+                let x = ri + ox;
+                let y = ti + oy;
+                draws.push(gui_sprite(empty_sprite, x, y, 9, 9, bg_tint));
                 let icon_sprite = food_sprite_name(
                     inspected.is_rotten,
                     if is_half {
@@ -641,12 +854,10 @@ impl Hooks for Mod {
                         FoodSpriteKind::Full
                     },
                 );
-                event.draw.sprite(
-                    icon_sprite,
-                    [0.0, 0.0, ICON, ICON],
-                    [x, y, ICON, ICON],
-                    Some(fg_tint),
-                );
+                draws.push(gui_sprite(icon_sprite, x, y, 9, 9, fg_tint));
+            }
+            if !draws.is_empty() {
+                let _ = event.draw.gui_paint_checked(&draws);
             }
 
             if show_saturation {
@@ -658,6 +869,7 @@ impl Hooks for Mod {
                 );
                 draw_saturation_icons(
                     event.draw,
+                    icons_id.as_ref(),
                     right,
                     top,
                     &offsets.food,
@@ -668,7 +880,12 @@ impl Hooks for Mod {
             }
         }
 
+        let is_peaceful = player
+            .level(host)
+            .and_then(|lvl| lvl.difficulty(host))
+            == Some("peaceful");
         if show_health
+            && !is_peaceful
             && !offsets.health.is_empty()
             && food.level < 18
             && !has_poison
@@ -689,31 +906,29 @@ impl Hooks for Mod {
             if modified_health > health {
                 let bg_tint = with_alpha(0xFFFFFF, flash_alpha * 0.25);
                 let fg_tint = with_alpha(0xFFFFFF, flash_alpha);
+                let container_sprite = heart_sprite_name(hardcore, HeartSpriteKind::Container);
+                let mut draws = Vec::with_capacity(20);
                 for (idx, is_half) in health_overlay_icons(health, modified_health) {
                     let [ox, oy] = offsets
                         .health
                         .get(idx)
                         .copied()
                         .unwrap_or([(idx as i32 % 10) * 8, -(idx as i32 / 10) * 10]);
-                    let x = left + ox as f32;
-                    let y = top + oy as f32;
-                    event.draw.sprite(
-                        heart_sprite_name(HeartSpriteKind::Container),
-                        [0.0, 0.0, ICON, ICON],
-                        [x, y, ICON, ICON],
-                        Some(bg_tint),
+                    let x = li + ox;
+                    let y = ti + oy;
+                    draws.push(gui_sprite(container_sprite, x, y, 9, 9, bg_tint));
+                    let heart_sprite = heart_sprite_name(
+                        hardcore,
+                        if is_half {
+                            HeartSpriteKind::Half
+                        } else {
+                            HeartSpriteKind::Full
+                        },
                     );
-                    let heart_sprite = heart_sprite_name(if is_half {
-                        HeartSpriteKind::Half
-                    } else {
-                        HeartSpriteKind::Full
-                    });
-                    event.draw.sprite(
-                        heart_sprite,
-                        [0.0, 0.0, ICON, ICON],
-                        [x, y, ICON, ICON],
-                        Some(fg_tint),
-                    );
+                    draws.push(gui_sprite(heart_sprite, x, y, 9, 9, fg_tint));
+                }
+                if !draws.is_empty() {
+                    let _ = event.draw.gui_paint_checked(&draws);
                 }
             }
         }
@@ -804,18 +1019,51 @@ impl Hooks for Mod {
         let mut state = lock_state(&self.state);
         if state.pending_tooltips.len() < 8 {
             state.pending_tooltips.push(PendingTooltip {
-                x: tx,
-                y: ty + y_off,
+                box_x: tx,
+                box_y: ty,
+                y_off,
+                scale: 1.0,
+                offset: [0.0, 0.0],
+                confirmed: false,
                 overlay,
             });
         }
         Flow::Continue
     }
 
+    fn render_tooltip_transform(
+        &self,
+        _host: &dyn ClientHost,
+        event: &mut RenderTooltipTransformEvent<'_>,
+    ) {
+        if event.stack.is_none() {
+            return;
+        }
+        let mut state = lock_state(&self.state);
+        if let Some(last) = state.pending_tooltips.iter_mut().rev().find(|t| !t.confirmed) {
+            last.box_x = event.x as f32;
+            last.box_y = event.y as f32;
+            last.scale = event.scale;
+            last.offset = *event.offset;
+            last.confirmed = true;
+        }
+    }
+
     fn screen_render_post(&self, _host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>) {
-        let pending = std::mem::take(&mut lock_state(&self.state).pending_tooltips);
+        let (pending, icons_id) = {
+            let mut state = lock_state(&self.state);
+            let pending = std::mem::take(&mut state.pending_tooltips);
+            let icons_id = if pending.iter().any(|t| t.confirmed) {
+                icons_texture_id(&mut state)
+            } else {
+                None
+            };
+            (pending, icons_id)
+        };
         for tooltip in pending {
-            draw_food_tooltip(event.draw, &tooltip);
+            if tooltip.confirmed {
+                draw_food_tooltip(event.draw, icons_id.as_ref(), &tooltip);
+            }
         }
     }
 }
