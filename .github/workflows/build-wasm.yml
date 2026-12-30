@@ -35,22 +35,9 @@ jobs:
           fi
           [[ "$REV" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Invalid SDK commit SHA: $REV"; exit 1; }
           if [ -n "${INPUT_SDK_REV:-}" ]; then
-            python3 - "$REV" <<'PY'
-            import re, sys
-            from pathlib import Path
-            rev = sys.argv[1]
-            p = Path("Cargo.toml")
-            p.write_text(re.sub(r'sdk\s*=\s*"[0-9a-f]{40}"', f'sdk = "{rev}"', p.read_text(), count=1))
-            PY
+            python3 -c 'import re, sys; from pathlib import Path; rev = sys.argv[1]; p = Path("Cargo.toml"); p.write_text(re.sub(r"sdk\s*=\s*\"[0-9a-f]{40}\"", f"sdk = \"{rev}\"", p.read_text(), count=1))' "$REV"
           fi
-          RUST_VERSION="$(python3 - "$REV" <<'PY'
-          import json, sys, urllib.request
-          rev = sys.argv[1]
-          url = f"https://github.com/horizon-rust/horizon/releases/download/sdk-{rev}/sdk.json"
-          data = json.loads(urllib.request.urlopen(url).read())
-          print(data["toolchain"]["rust"])
-          PY
-          )"
+          RUST_VERSION="$(python3 -c 'import json, sys, urllib.request; url = f"https://github.com/horizon-rust/horizon/releases/download/sdk-{sys.argv[1]}/sdk.json"; print(json.loads(urllib.request.urlopen(url).read())["toolchain"]["rust"])' "$REV")"
           echo "rev=$REV" >> "$GITHUB_OUTPUT"
           echo "rust_version=$RUST_VERSION" >> "$GITHUB_OUTPUT"
 
