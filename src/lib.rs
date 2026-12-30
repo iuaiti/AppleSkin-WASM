@@ -579,6 +579,9 @@ impl Hooks for Mod {
             )
             .tooltip("text.autoconfig.appleskin.option.maxHudOverlayFlashAlpha.@Tooltip"),
         );
+        // Request the optional `horizon:exhaustion_sync` channel so Horizon's integrated
+        // and dedicated servers deliver `player.food(host).exhaustion` to this client mod.
+        r.ask_player_exhaustion();
     }
 
     fn register_debug_entries(
@@ -624,7 +627,10 @@ impl Hooks for Mod {
         _host: &mut dyn ClientHost,
         event: &mut HudStatusLayoutEvent<'_>,
     ) {
-        lock_state(&self.state).show_food_while_riding = event.layout.show_food_while_riding;
+        let mut state = lock_state(&self.state);
+        state.riding_mount = false;
+        state.hud.valid = false;
+        state.show_food_while_riding = event.layout.show_food_while_riding;
     }
 
     fn health_hud(
@@ -665,8 +671,7 @@ impl Hooks for Mod {
                     };
                     (show_food, icons_texture_id(&mut state))
                 };
-                if host.is_paused()
-                    || !show_food
+                if !show_food
                     || !host
                         .setting_bool("show_food_exhaustion_hud_underlay")
                         .unwrap_or(true)
@@ -712,9 +717,6 @@ impl Hooks for Mod {
                 icons_texture_id(&mut state),
             )
         };
-        if host.is_paused() {
-            return;
-        }
 
         let show_saturation = host
             .setting_bool("show_saturation_hud_overlay")
